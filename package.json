@@ -1,12 +1,12 @@
 {
   "name": "robocopy-lite-gui",
-  "version": "0.5.1",
+  "version": "0.6.0",
   "private": true,
   "description": "Windows 持续同步和 Robocopy 备份任务面板",
   "main": "src/main.js",
   "scripts": {
     "start": "electron .",
-    "check": "node --check src/backup.js && node --check src/diagnostics.js && node --check src/progress.js && node --check src/sync-engine.js && node --check src/tasks.js && node --check src/main.js && node --check src/preload.js && node --check src/renderer.js && node --check src/log-page.js",
+    "check": "node --check src/backup.js && node --check src/diagnostics.js && node --check src/progress.js && node --check src/sync-engine.js && node --check src/tasks.js && node --check src/startup.js && node --check src/spinner.js && node --check src/main.js && node --check src/preload.js && node --check src/renderer.js && node --check src/log-page.js",
     "build:win": "electron-builder --win portable --x64"
   },
   "devDependencies": {

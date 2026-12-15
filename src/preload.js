@@ -3,6 +3,7 @@
 const { contextBridge, ipcRenderer } = require('electron');
 
 contextBridge.exposeInMainWorld('backup', {
+  repairAutoStart: () => ipcRenderer.invoke('repair-auto-start'),
   snapshot: () => ipcRenderer.invoke('snapshot'),
   chooseFolder: () => ipcRenderer.invoke('choose-folder'),
   configure: (id, form) => ipcRenderer.invoke('configure', id, form),

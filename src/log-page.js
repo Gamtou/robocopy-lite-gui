@@ -40,6 +40,7 @@
   }
 
   function show(showing) {
+    $('hero-status').hidden = showing;
     page.hidden = !showing;
     $('tasks-page').hidden = showing;
     $('logs-button').hidden = showing;
@@ -69,7 +70,7 @@
     control.setAttribute('aria-pressed', String(entry.id === selected));
     control.append(node('strong', entry.title || entry.taskName), badge(entry),
       node('time', time(entry.ended || entry.started), 'task-time'));
-    if (entry.error || entry.lastFile) control.append(node('span', entry.error || entry.lastFile, 'record-file'));
+    if (entry.error || entry.lastFile) control.append(node('span', entry.error || entry.lastFile, entry.error ? 'record-file record-error' : 'record-file'));
     control.addEventListener('click', () => {
       selected = entry.id;
       render();

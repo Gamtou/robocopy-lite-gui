@@ -31,7 +31,10 @@ function button(label, callback) {
   return node;
 }
 
-function message(id, text) {
+function show(node, visible) { node.hidden = !visible; }
+
+function message(id, text, tone) {
+  $(id).dataset.tone = tone || "";
   const node = $(id);
   node.textContent = text || '';
   node.hidden = !text;
@@ -72,6 +75,8 @@ function progressPanel(id) {
   const heading = element('div', '', 'progress-heading');
   const title = element('span');
   const metric = element('span');
+  title.className = 'progress-title';
+  metric.className = 'progress-metric';
   const bar = element('progress');
   const file = element('p', '', 'current-file');
   const fileBar = element('progress', '', 'file-progress');
@@ -146,15 +151,16 @@ function showProgress(id, progress, isExternal = false, started) {
   view.file.textContent = file ? (isExternal ? '日志报告的文件 · ' : '当前文件 · ') + fileState.filter(Boolean).join(' · ') : '';
   view.fileBar.hidden = isExternal || !file || !Number.isFinite(filePercent);
   meter(view.fileBar, '当前文件进度', filePercent);
-  const timing = elapsed === undefined ? [] : ['已用时 ' + duration(elapsed)];
-  if (stage === 'copying' && speed > 0 && Date.now() - speedAt < 6500) {
-    timing.push(readableBytes(speed) + '/s');
-    const fileOnly = total > 0 || !totalBytes;
-    const remaining = fileOnly ? fileBytes - fileTransferred : totalBytes - transferred;
-    if (remaining > 0) timing.push((fileOnly ? '当前文件预计剩余 ' : '预计剩余 ') + duration(remaining / speed));
-  }
-  view.timing.hidden = !timing.length;
-  view.timing.textContent = timing.join(' · ');
+const timing = [];
+if (elapsed !== undefined) timing.push({ text: '已用时 ' + duration(elapsed) });
+if (stage === 'copying' && speed > 0 && Date.now() - speedAt < 6500) {
+  timing.push({ text: readableBytes(speed) + '/s', className: 'stat-chip progress-speed' });
+  const fileOnly = total > 0 || !totalBytes;
+  const remaining = fileOnly ? fileBytes - fileTransferred : totalBytes - transferred;
+  if (remaining > 0) timing.push({ text: (fileOnly ? '当前文件预计剩余 ' : '预计剩余 ') + duration(remaining / speed) });
+}
+view.timing.hidden = !timing.length;
+view.timing.replaceChildren(...timing.map(item => element('span', item.text, item.className || 'stat-chip')));
 }
 
 async function action(callback, errorId = 'global-error') {
@@ -266,6 +272,7 @@ function card(task) {
   const { config } = task;
   const two = config.mode === 'two';
   const container = element('article', '', 'card');
+  container.dataset.state = task.state;
   const head = element('div', '', 'job-head');
   head.append(element('strong', config.name), tag(task.state));
   const mode = element('div', two ? '双向同步' : '单向累计备份', 'task-mode');
@@ -283,13 +290,14 @@ function card(task) {
   footer.append(last, controls);
   container.append(head, mode, routes(config.source, config.target, two));
   container.append(progressPanel(task.id));
-  if (task.error) container.append(element('p', task.error, 'notice'));
+  if (task.error) container.append(element('p', task.error, 'notice error'));
   container.append(footer);
   return container;
 }
 
 function externalCard(job) {
-  const container = element('article', '', 'card');
+  const container = element('article', '', 'card external');
+  container.dataset.state = job.state;
   const head = element('div', '', 'job-head');
   head.append(element('strong', job.preview ? '外部预览' : '外部任务'), tag(job.state));
   const controls = element('div', '', 'job-actions');
@@ -322,8 +330,9 @@ function externalCard(job) {
 }
 
 function render() {
-  const current = JSON.stringify(data, (key, value) => key === 'progress' ? undefined : value);
+  const current = JSON.stringify(data, (key, value) => (key === 'progress' || key === 'autoStartStatus') ? undefined : value);
   message('global-error', globalActionError || data.storageError);
+  renderAutoStart();
   if (current !== previousView) {
     previousView = current;
     const enabled = data.tasks.filter(task => task.enabled).length;
@@ -375,7 +384,7 @@ function conflictCard(task, item) {
 function runRow(run) {
   const row = element('div', '', 'history-row');
   row.append(tag(run.state, run.preview), element('time', date(run.ended || run.started), 'task-time'));
-  if (run.error) row.append(element('span', run.error, 'task-time'));
+  if (run.error) row.append(element('span', run.error, 'record-error'));
   row.append(button('查看日志', () => {
     selectedRun = run.id;
     void refreshLog();
@@ -407,6 +416,7 @@ async function renderDetail() {
   if (previousDetail !== key) {
     previousDetail = key;
     $('detail-title').textContent = task.config.name;
+    $('detail-status').dataset.state = task.state;
     $('detail-status').textContent = labels[task.state];
     $('detail-paths').replaceChildren(routes(task.config.source, task.config.target, task.config.mode === 'two'));
     message('detail-error', task.error);
@@ -469,19 +479,158 @@ $('delete-task').addEventListener('click', () => {
   }
 });
 $('preview').addEventListener('click', () => action(() => api.preview(viewing), 'detail-error'));
-$('settings-button').addEventListener('click', () => {
-  for (const option of $('settings-form').querySelectorAll('input')) option.checked = data.settings[option.name];
+const autoStartCopy = {
+  off: { pill: '未开启', pillAction: '去开启 ›', badge: '未开启', title: '开机自启当前未开启',
+    desc: '开启上方开关并保存后，登录 Windows 时会自动启动 Robocopy Lite。', tip: '', repair: false },
+  active: { pill: '已开启', pillAction: '设置 ›', badge: '已生效', title: '登录 Windows 后会自动启动',
+    desc: status => status.silent ? '开机后静默启动到系统托盘，不弹出主窗口。' : '开机后会打开主窗口，继续同步已启用的任务。',
+    tip: '', repair: false },
+  repaired: { pill: '路径已自动更新', pillAction: '查看 ›', badge: '已自动更新', title: '已自动更新为当前程序路径',
+    desc: '检测到程序位置变化（例如便携版升级或移动），已把开机启动项指向当前程序。下次开机起生效。', tip: '', repair: false },
+  disabled_by_os: { pill: '已被系统禁用', pillAction: '去修复 ›', badge: '被系统禁用', title: '开机自启已被 Windows 禁用',
+    desc: '这个启动项在系统里仍然存在，但被 Windows 任务管理器禁用了，开机时不会自动运行。',
+    tip: '修复方法：点下方「一键修复」重新启用；也可以在「任务管理器 → 启动应用」中手动启用 Robocopy Lite。', repair: true },
+  mismatch: { pill: '路径不一致', pillAction: '去修复 ›', badge: '路径不一致', title: '开机启动项指向了另一个位置',
+    desc: '系统里登记的程序路径与当前运行的便携版不一致（常见于移动文件或保留了旧版本）。修复后会改为当前程序。',
+    tip: '修复方法：点下方「一键修复」把启动项更新为当前程序位置。', repair: true },
+  error: { pill: '设置异常', pillAction: '查看 ›', badge: '设置异常', title: '开机自启状态读写失败',
+    desc: status => status.message || '系统没有允许修改开机启动项，开机自启暂时无法生效。',
+    tip: '可以点「一键修复」重试；如果仍然失败，检查安全软件或系统策略是否拦截了启动项写入。', repair: true },
+};
+let autoStartKey = '';
+function renderAutoStart() {
+  const status = data.autoStartStatus;
+  if (!status) return;
+  const key = JSON.stringify(status);
+  if (key === autoStartKey) return;
+  autoStartKey = key;
+  const state = autoStartCopy[status.state] ? status.state : 'error';
+  const copy = autoStartCopy[state];
+
+  const pill = $('autostart-pill');
+  pill.dataset.state = state;
+  $('autostart-pill-text').textContent = copy.pill;
+  $('autostart-pill-action').textContent = copy.pillAction;
+  pill.setAttribute('aria-label', '开机自启：' + copy.pill + '。点击打开设置中的开机自启选项');
+
+  const card = $('autostart-health');
+  card.dataset.state = state;
+  $('health-state-label').textContent = copy.badge;
+  $('health-title').textContent = copy.title;
+  $('health-desc').textContent = typeof copy.desc === 'function' ? copy.desc(status) : copy.desc;
+  const hasExe = state !== 'off' && Boolean(status.exePath);
+  show($('health-paths'), hasExe);
+  $('health-exe-row').hidden = !hasExe;
+  $('health-exe-path').textContent = status.exePath || '';
+  const showRegistered = hasExe && Boolean(status.registeredPath) && status.registeredPath !== status.exePath;
+  $('health-registered-row').hidden = !showRegistered;
+  $('health-registered-path').textContent = status.registeredPath || '';
+  const tip = typeof copy.tip === 'function' ? copy.tip(status) : copy.tip;
+  show($('health-tip'), Boolean(tip));
+  $('health-tip').textContent = tip || '';
+  const canRepair = Boolean(status.canRepair) && copy.repair;
+  show($('health-actions'), canRepair);
+  $('repair-autostart').hidden = !canRepair;
+  const checked = $('health-checked');
+  checked.textContent = status.checkedAt
+    ? '已核对 · ' + new Date(status.checkedAt).toLocaleTimeString('zh-CN', { hour12: false, hour: '2-digit', minute: '2-digit' })
+    : '';
+  checked.hidden = !status.checkedAt;
+}
+let savingSettings = false;
+let savedTimer = 0;
+
+function updateSilentAvailability() {
+  const form = $('settings-form');
+  const on = form.elements.autoStart.checked;
+  form.elements.autoStartSilent.disabled = !on;
+  const row = $('autostart-silent-row');
+  row.classList.toggle('is-disabled', !on);
+  row.setAttribute('aria-disabled', String(!on));
+  show($('autostart-silent-note'), !on);
+}
+
+function syncSettingsForm() {
+  const form = $('settings-form');
+  for (const name of ['autoStart', 'autoStartSilent', 'tray', 'notifications']) {
+    form.elements[name].checked = Boolean(data.settings[name]);
+  }
+  updateSilentAvailability();
+}
+
+function openSettings(focusSection) {
+  syncSettingsForm();
   message('settings-error', '');
+  message('settings-saved', '');
+  message('health-message', '');
+  $('autostart-section').classList.toggle('is-focused', focusSection === 'autostart');
+  renderAutoStart();
   settingsDialog.showModal();
+  if (focusSection === 'autostart') {
+    $('autostart-section').scrollIntoView({ block: 'nearest' });
+    $('settings-form').elements.autoStart.focus();
+  }
+}
+
+$('settings-button').addEventListener('click', () => openSettings());
+$('autostart-pill').addEventListener('click', () => openSettings('autostart'));
+$('settings-form').elements.autoStart.addEventListener('change', updateSilentAvailability);
+settingsDialog.addEventListener('close', () => {
+  $('autostart-section').classList.remove('is-focused');
+  message('health-message', '');
+  message('settings-saved', '');
 });
+
 $('settings-form').addEventListener('submit', event => {
   event.preventDefault();
-  const options = Object.fromEntries(new FormData(event.target));
-  const config = Object.fromEntries(Object.keys(options).map(key => [key, true]));
-  void action(async () => {
-    await api.settings(config);
-    settingsDialog.close();
-  }, 'settings-error');
+  if (savingSettings) return;
+  savingSettings = true;
+  const f = event.target.elements;
+  const autoStart = f.autoStart.checked;
+  const config = {
+    autoStart,
+    autoStartSilent: autoStart && f.autoStartSilent.checked,
+    tray: f.tray.checked,
+    notifications: f.notifications.checked,
+  };
+  message('settings-error', '');
+  void (async () => {
+    try {
+      await api.settings(config);
+      await refresh();
+      syncSettingsForm();
+      message('settings-saved', '设置已保存');
+      clearTimeout(savedTimer);
+      savedTimer = setTimeout(() => message('settings-saved', ''), 2400);
+    } catch (error) {
+      await refresh();
+      syncSettingsForm();
+      message('settings-error', errorText(error));
+    } finally {
+      savingSettings = false;
+    }
+  })();
+});
+
+$('repair-autostart').addEventListener('click', async () => {
+  const btn = $('repair-autostart');
+  if (btn.disabled) return;
+  btn.disabled = true;
+  btn.textContent = '正在修复…';
+  message('settings-error', '');
+  message('health-message', '');
+  try {
+    await api.repairAutoStart();
+    await refresh();
+    message('health-message', '已修复，开机自启已重新生效。', 'success');
+  } catch (error) {
+    await refresh();
+    message('health-message', '修复失败：' + errorText(error), 'danger');
+  } finally {
+    btn.disabled = false;
+    btn.textContent = '一键修复';
+    renderAutoStart();
+  }
 });
 void refresh();
 setInterval(refresh, 1000);

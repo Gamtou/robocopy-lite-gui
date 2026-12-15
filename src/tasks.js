@@ -36,7 +36,7 @@ class Tasks {
     this.journal = [];
     this.recentPids = new Map();
     this.external = external;
-    this.settings = { autoStart: false, tray: true, notifications: false };
+    this.settings = { autoStart: false, autoStartSilent: false, tray: true, notifications: false };
     this.writes = Promise.resolve();
     this.closed = false;
   }
@@ -51,6 +51,9 @@ class Tasks {
     }
     if (data.version === 2) {
       this.settings = { ...this.settings, ...data.settings };
+      this.settings.autoStart = data.settings?.autoStart === true;
+      this.settings.autoStartSilent = this.settings.autoStart &&
+        (data.settings.autoStartSilent === undefined || data.settings.autoStartSilent === true);
       for (const record of data.tasks) {
         if (!/^[0-9a-f-]{36}$/i.test(record.id)) continue;
         const task = { ...record, config: printable(record.config), rt: runtime() };
@@ -347,6 +350,7 @@ class Tasks {
       rt.runId = '';
       rt.preview = false;
       rt.progress = null;
+      this.onProgress?.();
       if (pending) this.schedule(task, settleMs);
     });
     return rt.running;
@@ -370,6 +374,7 @@ class Tasks {
           rt.child = child;
         }, logger, preview, report: state => {
           rt.progress = { ...rt.progress, ...state };
+          this.onProgress?.();
           if (state.file) run.lastFile = state.file;
         },
       });
@@ -428,6 +433,7 @@ class Tasks {
     rt.pending = false;
     for (const watcher of rt.watchers.splice(0)) watcher.close();
     rt.abort?.abort();
+    this.onProgress?.();
   }
 
   async pause(task, hold = '') {

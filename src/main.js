@@ -1,11 +1,14 @@
 'use strict';
 
-const { app, BrowserWindow, dialog, ipcMain, Menu, Tray, Notification, shell } = require('electron');
+const { app, BrowserWindow, dialog, ipcMain, Menu, Tray, nativeImage, Notification, shell } = require('electron');
 const path = require('node:path');
 const backup = require('./backup');
 const { externalProgress } = require('./progress');
 const { readFailure } = require('./diagnostics');
 const Tasks = require('./tasks');
+
+const { startup, hidden } = require('./startup');
+const { frames, spinner } = require('./spinner');
 
 app.setName('Robocopy Lite');
 
@@ -91,10 +94,37 @@ function launch() {
     window.focus();
   }
 
-  function autoStart(enabled) {
-    const loginPath = process.env.PORTABLE_EXECUTABLE_FILE || process.execPath;
-    const args = app.isPackaged ? ['--background'] : [app.getAppPath(), '--background'];
-    app.setLoginItemSettings({ openAtLogin: enabled, path: loginPath, args });
+  let login, animate, menuKey;
+  function menu(status, force = false) {
+    if (!tray || closing) return;
+    const labels = { off: '未开启', active: '已生效', repaired: '路径已自动更新',
+      mismatch: '路径不一致', disabled_by_os: '已被系统禁用', error: '设置异常' };
+    const key = status.state + status.desired;
+    if (!force && key === menuKey) return;
+    menuKey = key;
+    tray.setContextMenu(Menu.buildFromTemplate([
+      { label: '打开面板', click: showWindow },
+      { label: '登录 Windows 后启动', type: 'checkbox', checked: status.desired, click: item => {
+        const autoStart = item.checked;
+        operations = operations.then(async () => {
+          if (closing) return;
+          try {
+            await login.save({ ...tasks.settings, autoStart });
+            if (autoStart && (await login.check()).state === 'disabled_by_os') {
+              tasks.recordProblem('开机自启已被 Windows 禁用', '请打开面板，点击「开机自启」并选择「一键修复」。');
+              await tasks.save().catch(() => {});
+            }
+          }
+          catch (error) {
+            tasks.recordProblem('托盘切换自启失败', error.message);
+            await tasks.save().catch(() => {});
+            dialog.showErrorBox('切换开机自启失败', error.message);
+          } finally { menu(await login.check(), true); }
+        });
+      } },
+      { label: '开机自启 · ' + labels[status.state], enabled: false },
+      { label: '退出', click: () => app.quit() },
+    ]));
   }
 
   function notify(title, body) {
@@ -112,7 +142,7 @@ function launch() {
           const labels = {
             configure: '保存任务失败', start: '开始任务失败', pause: '暂停任务失败', remove: '删除任务失败',
             preview: '预览失败', 'cancel-external': '取消外部任务失败', 'adopt-external': '接管外部任务失败',
-            'resolve-conflict': '处理冲突失败', settings: '保存设置失败',
+            'resolve-conflict': '处理冲突失败', settings: '保存设置失败', 'repair-auto-start': '修复开机自启失败',
           };
           const task = tasks.tasks.get(args[0]) || external.get(args[0]);
           tasks.recordProblem(labels[channel], error.message, task);
@@ -163,12 +193,14 @@ function launch() {
   }
 
   function register() {
-    ipcMain.handle('snapshot', () => {
+    ipcMain.handle('snapshot', async () => {
+      const autoStartStatus = await login.check();
+      menu(autoStartStatus);
       const own = ownedPids();
       return {
         tasks: [...tasks.tasks.values()].map(task => tasks.view(task)),
         external: [...external.values()].filter(job => !own.has(job.pid)).slice(0, 30),
-        version: app.getVersion(), scanState, settings: tasks.settings, storageError: tasks.storageError,
+        autoStartStatus, version: app.getVersion(), scanState, settings: tasks.settings, storageError: tasks.storageError,
       };
     });
     ipcMain.handle('choose-folder', async () => {
@@ -215,28 +247,23 @@ function launch() {
     bind('remove', id => tasks.remove(id));
     bind('preview', id => tasks.preview(id));
     bind('resolve-conflict', (id, key, keep) => tasks.decide(id, key, keep));
-    bind('settings', async input => {
-      const previous = tasks.settings;
-      const updated = { tray: input.tray === true, autoStart: input.autoStart === true, notifications: input.notifications === true };
-      if (previous.autoStart !== updated.autoStart) autoStart(updated.autoStart);
-      tasks.settings = updated;
-      try { await tasks.save(); }
-      catch (error) {
-        tasks.settings = previous;
-        if (previous.autoStart !== updated.autoStart) autoStart(previous.autoStart);
-        throw error;
-      }
-    });
+    bind('settings', input => login.save(input).finally(async () => menu(await login.check())));
+    bind('repair-auto-start', () => login.repair().finally(async () => menu(await login.check())));
   }
 
   app.on('second-instance', showWindow);
+  function stopActivity() {
+    closing = true;
+    animate?.dispose();
+    clearInterval(scanTimer);
+    clearInterval(logTimer);
+  }
+
   app.on('before-quit', event => {
     if (mayExit) return;
     event.preventDefault();
     if (closing) return;
-    closing = true;
-    clearInterval(scanTimer);
-    clearInterval(logTimer);
+    stopActivity();
     void operations.then(() => tasks?.close()).finally(() => {
       mayExit = true;
       tray?.destroy();
@@ -248,16 +275,19 @@ function launch() {
     tasks = new Tasks(app.getPath('userData'), () => [...external.values()].filter(item => !item.ended));
     tasks.notify = notify;
     await tasks.load();
+    login = startup(app, tasks);
+    const initial = await login.init();
+    if (closing) return;
     register();
     window = new BrowserWindow({
       width: 1070, height: 750, minWidth: 715, minHeight: 545, icon,
-      title: 'Robocopy Lite', backgroundColor: '#f2f5fa', autoHideMenuBar: true, show: false,
+      title: 'Robocopy Lite', backgroundColor: '#f1f4f9', autoHideMenuBar: true, show: false,
       webPreferences: { preload: path.join(__dirname, 'preload.js'), sandbox: true, contextIsolation: true, nodeIntegration: false },
     });
     window.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
     window.webContents.on('will-navigate', event => event.preventDefault());
     window.once('ready-to-show', () => {
-      if (!process.argv.includes('--background') || !tasks.settings.tray) showWindow();
+      if (!hidden(process.argv, tasks.settings)) showWindow();
     });
     window.on('close', event => {
       if (mayExit) return;
@@ -266,11 +296,12 @@ function launch() {
       else app.quit();
     });
     tray = new Tray(icon);
-    tray.setToolTip('Robocopy Lite');
-    tray.setContextMenu(Menu.buildFromTemplate([
-      { label: '打开面板', click: showWindow },
-      { label: '退出', click: () => app.quit() },
-    ]));
+    menu(initial);
+    let images = [];
+    try { images = frames(nativeImage, path.join(__dirname, '../assets/sync.png')); }
+    catch { /* Keep the static tray icon if decoding fails. */ }
+    animate = spinner(tray, icon, images);
+    tasks.onProgress = () => animate(tasks.tasks.values());
     tray.on('double-click', showWindow);
     operations = refreshExternal().then(async () => {
       for (const task of tasks.tasks.values()) {
@@ -283,6 +314,7 @@ function launch() {
     logTimer.unref();
     await window.loadFile(path.join(__dirname, 'index.html'));
   }).catch(error => {
+    stopActivity();
     dialog.showErrorBox('无法启动 Robocopy Lite', error.message);
     mayExit = true;
     app.quit();
